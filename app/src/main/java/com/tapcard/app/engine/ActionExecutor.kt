@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.tapcard.app.R
 import com.tapcard.app.data.Lang
@@ -58,15 +59,7 @@ class ActionExecutor(context: Context) {
             "flashlight" -> doFlashlight(params)
             "volume" -> doVolume(params)
             "ringer" -> doRinger(params)
-            "timer" -> {
-                val minutes = params["duration"]?.toIntOrNull() ?: 25
-                val intent = Intent(AlarmClock.ACTION_SET_TIMER)
-                    .putExtra(AlarmClock.EXTRA_LENGTH, minutes * 60)
-                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                    .putExtra(AlarmClock.EXTRA_MESSAGE, "TapCard")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startExternal(intent, lt("برنامهٔ ساعت روی این گوشی پیدا نشد", "No clock app found on this phone"))
-            }
+            "timer" -> doTimer(params)
             "alarm" -> doAlarm(params)
             "open" -> doOpen(params)
             "message" -> doMessage(params)
@@ -122,10 +115,12 @@ class ActionExecutor(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val state = params["state"] ?: "on"
         val mode = params["mode"] ?: "dnd"
-        if (state == "on" && !nm.isNotificationPolicyAccessGranted) {
+        // Reading/changing the interruption filter needs policy access for both "on" and "off":
+        // without it setInterruptionFilter silently does nothing or throws SecurityException.
+        if (!nm.isNotificationPolicyAccessGranted) {
             return ActionResult.NeedsPermission(
                 PermKind.DND,
-                lt("برای روشن کردن حالت تمرکز، دسترسی «مزاحم نشوید» لازم است.", "Do Not Disturb access is needed to turn on focus mode.")
+                lt("برای تغییر حالت تمرکز، دسترسی «مزاحم نشوید» لازم است.", "Do Not Disturb access is needed to change focus mode.")
             )
         }
         return try {
@@ -153,10 +148,12 @@ class ActionExecutor(context: Context) {
                 lt("برای تنظیم روشنایی، اجازهٔ «تغییر تنظیمات سیستم» لازم است.", "“Modify system settings” access is needed to set brightness.")
             )
         }
-        val level = (params["level"]?.toIntOrNull() ?: 80).coerceIn(5, 100)
+        val level = (params["level"]?.toIntOrNull() ?: 80).coerceIn(0, 100)
         val value = (level * 255 / 100).coerceIn(1, 255)
         return try {
             val resolver = context.contentResolver
+            // Switch to manual mode first: on auto-brightness ROMs the brightness value is ignored
+            // (or immediately overwritten by the sensor) unless the mode is manual.
             Settings.System.putInt(
                 resolver,
                 Settings.System.SCREEN_BRIGHTNESS_MODE,
@@ -164,6 +161,11 @@ class ActionExecutor(context: Context) {
             )
             Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, value)
             ActionResult.Ok()
+        } catch (se: SecurityException) {
+            ActionResult.NeedsPermission(
+                PermKind.WRITE_SETTINGS,
+                lt("برای تنظیم روشنایی، اجازهٔ «تغییر تنظیمات سیستم» لازم است.", "“Modify system settings” access is needed to set brightness.")
+            )
         } catch (t: Throwable) {
             ActionResult.Failed(lt("تنظیم روشنایی ممکن نشد", "Couldn't set brightness"))
         }
@@ -206,10 +208,23 @@ class ActionExecutor(context: Context) {
             "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
             else -> AudioManager.RINGER_MODE_NORMAL
         }
+        // Since Android 7, switching to RINGER_MODE_SILENT is only allowed with DND access.
+        // Check up front so the user gets a clear prompt instead of an OEM-specific SecurityException.
+        if (mode == AudioManager.RINGER_MODE_SILENT) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (!nm.isNotificationPolicyAccessGranted) {
+                return ActionResult.NeedsPermission(
+                    PermKind.DND,
+                    lt("برای حالت بی‌صدا، دسترسی «مزاحم نشوید» لازم است.", "Do Not Disturb access is needed for silent mode.")
+                )
+            }
+        }
         return try {
             am.ringerMode = mode
             ActionResult.Ok()
         } catch (se: SecurityException) {
+            // Some OEM builds (Samsung One UI, Xiaomi HyperOS) throw for other modes too when
+            // policy access is missing; report the same DND permission request.
             ActionResult.NeedsPermission(
                 PermKind.DND,
                 lt("برای تغییر حالت زنگ، دسترسی «مزاحم نشوید» لازم است.", "Do Not Disturb access is needed to change the ringer.")
@@ -219,17 +234,47 @@ class ActionExecutor(context: Context) {
         }
     }
 
+    private fun doTimer(params: Map<String, String>): ActionResult {
+        val minutes = (params["duration"]?.toIntOrNull() ?: 25).coerceAtLeast(1)
+        fun clockIntent(skipUi: Boolean) = Intent(AlarmClock.ACTION_SET_TIMER)
+            .putExtra(AlarmClock.EXTRA_LENGTH, minutes * 60)
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
+            .putExtra(AlarmClock.EXTRA_MESSAGE, "TapCard")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return launchClockWithFallback(
+            skipUi = clockIntent(true),
+            openUi = clockIntent(false),
+            failMessage = lt("برنامهٔ ساعت روی این گوشی پیدا نشد", "No clock app found on this phone")
+        )
+    }
+
     private fun doAlarm(params: Map<String, String>): ActionResult {
         val raw = params["time"] ?: "07:00"
         val m = Regex("^(\\d{1,2}):(\\d{2})").find(raw)
         val hour = (m?.groupValues?.get(1)?.toIntOrNull() ?: 7).coerceIn(0, 23)
         val minute = (m?.groupValues?.get(2)?.toIntOrNull() ?: 0).coerceIn(0, 59)
-        val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+        fun clockIntent(skipUi: Boolean) = Intent(AlarmClock.ACTION_SET_ALARM)
             .putExtra(AlarmClock.EXTRA_HOUR, hour)
             .putExtra(AlarmClock.EXTRA_MINUTES, minute)
-            .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            .putExtra(AlarmClock.EXTRA_SKIP_UI, skipUi)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return startExternal(intent, lt("برنامهٔ ساعت روی این گوشی پیدا نشد", "No clock app found on this phone"))
+        return launchClockWithFallback(
+            skipUi = clockIntent(true),
+            openUi = clockIntent(false),
+            failMessage = lt("برنامهٔ ساعت روی این گوشی پیدا نشد", "No clock app found on this phone")
+        )
+    }
+
+    /**
+     * Stock/AOSP clock apps accept EXTRA_SKIP_UI = true and set the timer/alarm silently.
+     * Several OEM ROMs (Xiaomi HyperOS/MIUI, some Samsung One UI builds) reject that launch,
+     * so when the skip-UI attempt throws we retry with SKIP_UI = false, which opens the Clock
+     * app with the timer/alarm already pre-filled for one tap on Start/Save.
+     */
+    private fun launchClockWithFallback(skipUi: Intent, openUi: Intent, failMessage: LocalizedText): ActionResult {
+        if (startExternal(skipUi, failMessage) is ActionResult.Ok) return ActionResult.Ok()
+        if (startExternal(openUi, failMessage) is ActionResult.Ok) return ActionResult.Ok()
+        return ActionResult.Failed(failMessage)
     }
 
     private fun doOpen(params: Map<String, String>): ActionResult {
@@ -243,19 +288,74 @@ class ActionExecutor(context: Context) {
     private fun doMessage(params: Map<String, String>): ActionResult {
         val text = params["text"] ?: ""
         val app = params["app"] ?: "telegram"
+        val fail = lt("اپ پیام‌رسان پیدا نشد", "No messaging app found")
+        val encoded = try {
+            URLEncoder.encode(text, "UTF-8").replace("+", "%20")
+        } catch (t: Throwable) {
+            text
+        }
         return try {
-            val encoded = URLEncoder.encode(text, "UTF-8")
-            val intent = when (app) {
-                "sms" -> Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")).putExtra("sms_body", text)
-                "whatsapp" -> Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/?text=$encoded"))
-                else -> Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/share/url?url=&text=$encoded"))
+            when (app) {
+                "sms" -> {
+                    val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
+                        .putExtra("sms_body", text)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startExternal(intent, fail)
+                }
+                "whatsapp" -> {
+                    // Direct share intent into WhatsApp first (no browser round-trip); if WhatsApp
+                    // isn't installed or refuses it, fall back to the wa.me https link.
+                    if (startExternal(shareText(text, "com.whatsapp"), fail) is ActionResult.Ok) {
+                        ActionResult.Ok()
+                    } else {
+                        val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/?text=$encoded"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startExternal(web, fail)
+                    }
+                }
+                else -> {
+                    // Telegram: main app -> Telegram Web package -> t.me share link -> system share sheet.
+                    val telegramPackages = listOf("org.telegram.messenger", "org.telegram.messenger.web")
+                    var result: ActionResult? = null
+                    for (pkg in telegramPackages) {
+                        val r = startExternal(shareText(text, pkg), fail)
+                        if (r is ActionResult.Ok) {
+                            result = r
+                            break
+                        }
+                    }
+                    if (result is ActionResult.Ok) {
+                        result
+                    } else {
+                        val url = "https://t.me/share/url?url=" + URLEncoder.encode("https://tapcard.app", "UTF-8") +
+                            "&text=" + encoded
+                        val tg = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (startExternal(tg, fail) is ActionResult.Ok) {
+                            ActionResult.Ok()
+                        } else {
+                            val chooser = Intent.createChooser(
+                                Intent(Intent.ACTION_SEND)
+                                    .setType("text/plain")
+                                    .putExtra(Intent.EXTRA_TEXT, text),
+                                null
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startExternal(chooser, fail)
+                        }
+                    }
+                }
             }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startExternal(intent, lt("اپ پیام‌رسان پیدا نشد", "No messaging app found"))
         } catch (t: Throwable) {
             ActionResult.Failed(lt("ارسال پیام ممکن نشد", "Couldn't send the message"))
         }
     }
+
+    private fun shareText(text: String, pkg: String): Intent =
+        Intent(Intent.ACTION_SEND)
+            .setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, text)
+            .setPackage(pkg)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     private fun doCopy(params: Map<String, String>): ActionResult {
         return try {
@@ -275,6 +375,14 @@ class ActionExecutor(context: Context) {
             return ActionResult.NeedsPermission(
                 PermKind.NOTIFICATIONS,
                 lt("برای نمایش اعلان، اجازهٔ اعلان‌ها لازم است.", "Notification permission is needed to show notifications.")
+            )
+        }
+        // Even with the runtime permission granted (or on Android < 13), the user may have
+        // switched off notifications for TapCard in system settings; notify() would silently drop it.
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return ActionResult.NeedsPermission(
+                PermKind.NOTIFICATIONS,
+                lt("اعلان‌های TapCard در تنظیمات گوشی خاموش است.", "Notifications for TapCard are turned off in phone settings.")
             )
         }
         return try {
@@ -312,15 +420,30 @@ class ActionExecutor(context: Context) {
                         lt("موتور صدا در دسترس نیست", "Text-to-speech is not available")
                     )
                 }
-                val preferred = if (lang == Lang.FA) Locale("fa", "IR") else Locale.US
+                // Pick the first language the installed TTS engine actually supports:
+                // for Persian try fa-IR -> fa -> en-US -> device default, never fail on a missing voice.
+                val candidates = if (lang == Lang.FA) {
+                    listOf(Locale("fa", "IR"), Locale("fa"), Locale.US, Locale.getDefault())
+                } else {
+                    listOf(Locale.US, Locale.getDefault())
+                }
                 try {
-                    if (tts.isLanguageAvailable(preferred) >= TextToSpeech.LANG_AVAILABLE) {
-                        tts.language = preferred
-                    } else {
-                        tts.language = Locale.getDefault()
+                    var applied = false
+                    for (candidate in candidates) {
+                        val available = tts.isLanguageAvailable(candidate)
+                        if (available >= TextToSpeech.LANG_AVAILABLE) {
+                            val res = tts.setLanguage(candidate)
+                            if (res >= TextToSpeech.LANG_AVAILABLE) {
+                                applied = true
+                                break
+                            }
+                        }
+                    }
+                    if (!applied) {
+                        runCatching { tts.setLanguage(Locale.getDefault()) }
                     }
                 } catch (t: Throwable) {
-                    // keep default language
+                    // keep the engine's default language
                 }
                 val done = CompletableDeferred<Boolean>()
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
